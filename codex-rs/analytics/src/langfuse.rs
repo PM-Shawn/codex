@@ -172,6 +172,41 @@ fn translate_turn_event(
     }));
 }
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use codex_login::default_client::create_client;
+
+const LANGFUSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub(crate) async fn post_batch(
+    ingestion_url: &str,
+    public_key: &str,
+    secret_key: &str,
+    batch: &IngestionBatch,
+) {
+    if batch.batch.is_empty() {
+        return;
+    }
+    let auth = format!("Basic {}", B64.encode(format!("{public_key}:{secret_key}")));
+    let resp = create_client()
+        .post(ingestion_url)
+        .timeout(LANGFUSE_TIMEOUT)
+        .header("Authorization", auth)
+        .header("Content-Type", "application/json")
+        .json(batch)
+        .send()
+        .await;
+    match resp {
+        Ok(r) if r.status().is_success() => {}
+        Ok(r) => {
+            let status = r.status();
+            let body = r.text().await.unwrap_or_default();
+            tracing::warn!("langfuse ingestion failed with status {status}: {body}");
+        }
+        Err(e) => tracing::warn!("langfuse ingestion request error: {e}"),
+    }
+}
+
 /// Convert a unix-seconds timestamp to an ISO-8601 string with millisecond
 /// precision, e.g. `"2024-01-15T10:30:00.000Z"`.
 fn unix_secs_to_iso8601(secs: u64) -> String {
@@ -300,6 +335,65 @@ mod tests {
             assert_eq!(usage.total, 150);
             assert_eq!(usage.unit, "TOKENS");
         }
+    }
+
+    #[tokio::test]
+    async fn post_batch_sends_basic_auth_and_body() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/public/ingestion"))
+            .and(header(
+                "authorization",
+                "Basic cGtfdGVzdDpza190ZXN0",
+            )) // base64("pk_test:sk_test")
+            .respond_with(ResponseTemplate::new(207))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let batch = IngestionBatch {
+            batch: vec![IngestionEvent::TraceCreate(TraceBody {
+                id: "codex-thread_abc".into(),
+                name: "codex-thread-thread_abc".into(),
+                timestamp: "2026-06-17T00:00:00.000Z".into(),
+                user_id: None,
+                session_id: Some("thread_abc".into()),
+                metadata: None,
+            })],
+        };
+        post_batch(
+            &format!("{}/api/public/ingestion", server.uri()),
+            "pk_test",
+            "sk_test",
+            &batch,
+        )
+        .await;
+        // Mock verifies on drop via `.expect(1)`
+    }
+
+    #[tokio::test]
+    async fn post_batch_with_empty_batch_does_not_send() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(207))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let batch = IngestionBatch { batch: vec![] };
+        post_batch(
+            &format!("{}/api/public/ingestion", server.uri()),
+            "pk",
+            "sk",
+            &batch,
+        )
+        .await;
     }
 
     #[test]

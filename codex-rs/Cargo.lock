@@ -1898,6 +1898,8 @@ dependencies = [
 name = "codex-analytics"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
+ "chrono",
  "codex-app-server-protocol",
  "codex-git-utils",
  "codex-login",
@@ -1913,6 +1915,7 @@ dependencies = [
  "sha1 0.10.6",
  "tokio",
  "tracing",
+ "wiremock",
 ]
 
 [[package]]
