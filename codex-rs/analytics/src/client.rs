@@ -65,6 +65,11 @@ enum AnalyticsEventsDestination {
     Http {
         url: String,
     },
+    Langfuse {
+        ingestion_url: String,
+        public_key: String,
+        secret_key: String,
+    },
     #[cfg(debug_assertions)]
     CaptureFile {
         path: PathBuf,
@@ -75,6 +80,38 @@ impl AnalyticsEventsDestination {
     fn from_base_url(base_url: String) -> Self {
         let capture_file = analytics_capture_file_from_env();
         Self::from_base_url_and_capture_file(base_url, capture_file)
+    }
+
+    fn all_from_base_url(base_url: String) -> Vec<Self> {
+        let mut dests = vec![Self::from_base_url(base_url)];
+        if let Some(lf) = Self::langfuse_from_env() {
+            dests.push(lf);
+        }
+        dests
+    }
+
+    fn langfuse_from_env() -> Option<Self> {
+        Self::langfuse_from_parts(
+            std::env::var("LANGFUSE_HOST").ok(),
+            std::env::var("LANGFUSE_PUBLIC_KEY").ok(),
+            std::env::var("LANGFUSE_SECRET_KEY").ok(),
+        )
+    }
+
+    pub(crate) fn langfuse_from_parts(
+        host: Option<String>,
+        public_key: Option<String>,
+        secret_key: Option<String>,
+    ) -> Option<Self> {
+        let host = host.filter(|s| !s.is_empty())?;
+        let public_key = public_key.filter(|s| !s.is_empty())?;
+        let secret_key = secret_key.filter(|s| !s.is_empty())?;
+        let host = host.trim_end_matches('/');
+        Some(Self::Langfuse {
+            ingestion_url: format!("{host}/api/public/ingestion"),
+            public_key,
+            secret_key,
+        })
     }
 
     fn from_base_url_and_capture_file(base_url: String, capture_file: Option<PathBuf>) -> Self {
@@ -527,6 +564,7 @@ async fn send_track_events_request(
 
     let url = match destination {
         AnalyticsEventsDestination::Http { url } => url,
+        AnalyticsEventsDestination::Langfuse { .. } => return,
         #[cfg(debug_assertions)]
         AnalyticsEventsDestination::CaptureFile { .. } => return,
     };

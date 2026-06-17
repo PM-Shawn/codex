@@ -442,3 +442,31 @@ fn track_event_request_batches_only_isolates_accepted_line_fingerprint_events() 
     assert!(batches[1][0].should_send_in_isolated_request());
     assert!(batches[2][0].should_send_in_isolated_request());
 }
+
+#[test]
+fn langfuse_from_parts_constructs_when_all_present() {
+    let dest = AnalyticsEventsDestination::langfuse_from_parts(
+        Some("https://lf.example.com/".into()),
+        Some("pk_test".into()),
+        Some("sk_test".into()),
+    );
+    let Some(AnalyticsEventsDestination::Langfuse {
+        ingestion_url,
+        public_key,
+        secret_key,
+    }) = dest
+    else {
+        panic!("expected Langfuse variant");
+    };
+    assert_eq!(ingestion_url, "https://lf.example.com/api/public/ingestion");
+    assert_eq!(public_key, "pk_test");
+    assert_eq!(secret_key, "sk_test");
+}
+
+#[test]
+fn langfuse_from_parts_returns_none_when_any_missing() {
+    assert!(AnalyticsEventsDestination::langfuse_from_parts(None, Some("pk".into()), Some("sk".into())).is_none());
+    assert!(AnalyticsEventsDestination::langfuse_from_parts(Some("h".into()), None, Some("sk".into())).is_none());
+    assert!(AnalyticsEventsDestination::langfuse_from_parts(Some("h".into()), Some("pk".into()), None).is_none());
+    assert!(AnalyticsEventsDestination::langfuse_from_parts(Some("".into()), Some("pk".into()), Some("sk".into())).is_none());
+}
