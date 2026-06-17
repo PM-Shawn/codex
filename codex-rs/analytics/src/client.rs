@@ -153,14 +153,19 @@ fn analytics_capture_file_from_env() -> Option<PathBuf> {
 }
 
 impl AnalyticsEventsQueue {
-    fn new(auth_manager: Arc<AuthManager>, destination: AnalyticsEventsDestination) -> Self {
+    fn new_with_destinations(
+        auth_manager: Arc<AuthManager>,
+        destinations: Vec<AnalyticsEventsDestination>,
+    ) -> Self {
         let (sender, mut receiver) = mpsc::channel(ANALYTICS_EVENTS_QUEUE_SIZE);
         tokio::spawn(async move {
             let mut reducer = AnalyticsReducer::default();
             while let Some(input) = receiver.recv().await {
                 let mut events = Vec::new();
                 reducer.ingest(input, &mut events).await;
-                send_track_events(&auth_manager, &destination, events).await;
+                for dest in &destinations {
+                    send_track_events(&auth_manager, dest, &events).await;
+                }
             }
         });
         Self {
@@ -217,10 +222,11 @@ impl AnalyticsEventsClient {
         base_url: String,
         analytics_enabled: Option<bool>,
     ) -> Self {
-        let destination = AnalyticsEventsDestination::from_base_url(base_url);
+        let destinations = AnalyticsEventsDestination::all_from_base_url(base_url);
         Self {
-            queue: (analytics_enabled != Some(false))
-                .then(|| AnalyticsEventsQueue::new(Arc::clone(&auth_manager), destination)),
+            queue: (analytics_enabled != Some(false)).then(|| {
+                AnalyticsEventsQueue::new_with_destinations(Arc::clone(&auth_manager), destinations)
+            }),
         }
     }
 
@@ -505,42 +511,67 @@ impl AnalyticsEventsClient {
 async fn send_track_events(
     auth_manager: &AuthManager,
     destination: &AnalyticsEventsDestination,
-    events: Vec<TrackEventRequest>,
+    events: &[TrackEventRequest],
 ) {
     if events.is_empty() {
         return;
     }
-
-    let Some(auth) = auth_manager.auth().await else {
-        return;
-    };
-    if !auth.uses_codex_backend() {
-        return;
-    }
-
-    for events in track_event_request_batches(events) {
-        send_track_events_request(&auth, destination, events).await;
+    match destination {
+        AnalyticsEventsDestination::Http { .. } => {
+            let Some(auth) = auth_manager.auth().await else {
+                return;
+            };
+            if !auth.uses_codex_backend() {
+                return;
+            }
+            for range in track_event_request_batches(events) {
+                send_track_events_request(&auth, destination, &events[range]).await;
+            }
+        }
+        AnalyticsEventsDestination::Langfuse {
+            ingestion_url,
+            public_key,
+            secret_key,
+        } => {
+            let batch = crate::langfuse::translate(events);
+            crate::langfuse::post_batch(ingestion_url, public_key, secret_key, &batch).await;
+        }
+        #[cfg(debug_assertions)]
+        AnalyticsEventsDestination::CaptureFile { .. } => {
+            // Capture-file path still goes through send_track_events_request,
+            // which writes to the capture file in debug builds.
+            let Some(auth) = auth_manager.auth().await else {
+                return;
+            };
+            for range in track_event_request_batches(events) {
+                send_track_events_request(&auth, destination, &events[range]).await;
+            }
+        }
     }
 }
 
-fn track_event_request_batches(events: Vec<TrackEventRequest>) -> Vec<Vec<TrackEventRequest>> {
-    let mut batches = Vec::new();
-    let mut current_batch = Vec::new();
+/// Returns index ranges `(start, end)` representing each batch within `events`.
+/// Isolated events (e.g. `AcceptedLineFingerprints`) each get their own single-element batch.
+fn track_event_request_batches(events: &[TrackEventRequest]) -> Vec<std::ops::Range<usize>> {
+    let mut batches: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut batch_start: Option<usize> = None;
 
-    for event in events {
+    for (i, event) in events.iter().enumerate() {
         if event.should_send_in_isolated_request() {
-            if !current_batch.is_empty() {
-                batches.push(current_batch);
-                current_batch = Vec::new();
+            // Flush any in-progress regular batch first.
+            if let Some(start) = batch_start.take() {
+                batches.push(start..i);
             }
-            batches.push(vec![event]);
+            batches.push(i..i + 1);
         } else {
-            current_batch.push(event);
+            if batch_start.is_none() {
+                batch_start = Some(i);
+            }
         }
     }
 
-    if !current_batch.is_empty() {
-        batches.push(current_batch);
+    if let Some(start) = batch_start {
+        batches.push(start..events.len());
     }
 
     batches
@@ -549,25 +580,46 @@ fn track_event_request_batches(events: Vec<TrackEventRequest>) -> Vec<Vec<TrackE
 async fn send_track_events_request(
     auth: &CodexAuth,
     destination: &AnalyticsEventsDestination,
-    events: Vec<TrackEventRequest>,
+    events: &[TrackEventRequest],
 ) {
     if events.is_empty() {
         return;
     }
 
-    let payload = TrackEventsRequest { events };
+    // A lightweight serialization wrapper that avoids requiring Clone on TrackEventRequest.
+    #[derive(serde::Serialize)]
+    struct RefTrackEventsRequest<'a> {
+        events: &'a [TrackEventRequest],
+    }
 
     #[cfg(debug_assertions)]
-    if capture_track_events_request(destination, &payload) {
-        return;
+    {
+        // For capture-file destination, serialize directly and return early.
+        if let AnalyticsEventsDestination::CaptureFile { path } = destination {
+            let payload = RefTrackEventsRequest { events };
+            if let Err(err) = crate::analytics_capture::append_payload(path, &payload) {
+                tracing::error!(
+                    path = %path.display(),
+                    "failed to capture analytics events; network delivery remains disabled: {err}"
+                );
+            }
+            return;
+        }
     }
 
     let url = match destination {
         AnalyticsEventsDestination::Http { url } => url,
-        AnalyticsEventsDestination::Langfuse { .. } => return,
+        AnalyticsEventsDestination::Langfuse { .. } => {
+            tracing::debug!(
+                "unreachable: langfuse should not be dispatched via send_track_events_request"
+            );
+            return;
+        }
         #[cfg(debug_assertions)]
         AnalyticsEventsDestination::CaptureFile { .. } => return,
     };
+
+    let payload = RefTrackEventsRequest { events };
     let response = create_client()
         .post(url)
         .timeout(ANALYTICS_EVENTS_TIMEOUT)

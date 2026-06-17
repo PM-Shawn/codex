@@ -1,4 +1,4 @@
-use crate::events::TrackEventsRequest;
+use serde::Serialize;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io;
@@ -12,7 +12,7 @@ pub(crate) fn initialize(path: &Path) -> io::Result<()> {
     open_capture_file(path).map(drop)
 }
 
-pub(crate) fn append_payload(path: &Path, payload: &TrackEventsRequest) -> io::Result<()> {
+pub(crate) fn append_payload(path: &Path, payload: &impl Serialize) -> io::Result<()> {
     let mut line = serde_json::to_vec(payload)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     line.push(b'\n');

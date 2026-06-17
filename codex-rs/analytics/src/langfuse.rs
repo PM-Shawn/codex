@@ -71,10 +71,10 @@ pub(crate) struct UsageBody {
     pub(crate) unit: &'static str,
 }
 
-pub(crate) fn translate(events: Vec<TrackEventRequest>) -> IngestionBatch {
+pub(crate) fn translate(events: &[TrackEventRequest]) -> IngestionBatch {
     let mut batch = Vec::with_capacity(events.len());
     for ev in events {
-        translate_one(&ev, &mut batch);
+        translate_one(ev, &mut batch);
     }
     IngestionBatch { batch }
 }
@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn translate_empty_input_returns_empty_batch() {
-        let out = translate(vec![]);
+        let out = translate(&[]);
         assert!(out.batch.is_empty());
     }
 
@@ -304,7 +304,7 @@ mod tests {
         };
         let req = TrackEventRequest::TurnEvent(Box::new(turn));
 
-        let batch = translate(vec![req]);
+        let batch = translate(&[req]);
         assert_eq!(batch.batch.len(), 2, "expected trace + generation");
         assert!(
             matches!(batch.batch[0], IngestionEvent::TraceCreate(_)),
@@ -447,7 +447,7 @@ mod tests {
         };
         let req = TrackEventRequest::McpToolCall(call);
 
-        let batch = translate(vec![req]);
+        let batch = translate(&[req]);
         assert_eq!(batch.batch.len(), 1, "expected exactly one SpanCreate");
 
         let IngestionEvent::SpanCreate(ref body) = batch.batch[0] else {

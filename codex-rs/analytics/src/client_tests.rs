@@ -181,7 +181,7 @@ async fn capture_file_writes_exact_serialized_request() {
     let expected_event = serde_json::to_value(&event).expect("serialize expected event");
     let auth = codex_login::CodexAuth::create_dummy_chatgpt_auth_for_testing();
 
-    send_track_events_request(&auth, &destination, vec![event]).await;
+    send_track_events_request(&auth, &destination, &[event]).await;
 
     let contents = fs::read_to_string(&capture_path).expect("read capture file");
     let lines = contents.lines().collect::<Vec<_>>();
@@ -207,8 +207,8 @@ async fn capture_file_writes_final_batches_as_separate_lines() {
         sample_regular_track_event("thread-3"),
     ];
 
-    for batch in track_event_request_batches(events) {
-        send_track_events_request(&auth, &destination, batch).await;
+    for range in track_event_request_batches(&events) {
+        send_track_events_request(&auth, &destination, &events[range]).await;
     }
 
     let contents = fs::read_to_string(&capture_path).expect("read capture file");
@@ -425,22 +425,23 @@ fn track_response_only_enqueues_analytics_relevant_responses() {
 
 #[test]
 fn track_event_request_batches_only_isolates_accepted_line_fingerprint_events() {
-    let batches = track_event_request_batches(vec![
+    let events = vec![
         sample_regular_track_event("thread-1"),
         sample_regular_track_event("thread-2"),
         sample_accepted_line_fingerprint_event("thread-3"),
         sample_accepted_line_fingerprint_event("thread-4"),
         sample_regular_track_event("thread-5"),
         sample_regular_track_event("thread-6"),
-    ]);
+    ];
+    let batches = track_event_request_batches(&events);
 
     assert_eq!(batches.len(), 4);
     assert_eq!(batches[0].len(), 2);
     assert_eq!(batches[1].len(), 1);
     assert_eq!(batches[2].len(), 1);
     assert_eq!(batches[3].len(), 2);
-    assert!(batches[1][0].should_send_in_isolated_request());
-    assert!(batches[2][0].should_send_in_isolated_request());
+    assert!(events[batches[1].clone()][0].should_send_in_isolated_request());
+    assert!(events[batches[2].clone()][0].should_send_in_isolated_request());
 }
 
 #[test]
@@ -469,4 +470,136 @@ fn langfuse_from_parts_returns_none_when_any_missing() {
     assert!(AnalyticsEventsDestination::langfuse_from_parts(Some("h".into()), None, Some("sk".into())).is_none());
     assert!(AnalyticsEventsDestination::langfuse_from_parts(Some("h".into()), Some("pk".into()), None).is_none());
     assert!(AnalyticsEventsDestination::langfuse_from_parts(Some("".into()), Some("pk".into()), Some("sk".into())).is_none());
+}
+
+fn make_test_auth_manager_chatgpt() -> Arc<codex_login::AuthManager> {
+    codex_login::AuthManager::from_auth_for_testing(
+        codex_login::CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+    )
+}
+
+/// Build a minimal `TrackEventRequest::TurnEvent` directly (no reducer needed).
+/// This variant is handled by both the Http path (serialized as-is) and the
+/// Langfuse path (translated into a trace + generation pair).
+fn make_sample_turn_event_request() -> TrackEventRequest {
+    use crate::events::*;
+    use crate::facts::ThreadInitializationMode;
+
+    let turn = CodexTurnEventRequest {
+        event_type: "codex_turn",
+        event_params: CodexTurnEventParams {
+            thread_id: "thread-fanout-test".to_string(),
+            session_id: "session-fanout".to_string(),
+            turn_id: "turn-fanout-1".to_string(),
+            submission_type: None,
+            app_server_client: CodexAppServerClientMetadata {
+                product_client_id: "test-client".to_string(),
+                client_name: None,
+                client_version: None,
+                rpc_transport: AppServerRpcTransport::Stdio,
+                experimental_api_enabled: None,
+            },
+            runtime: CodexRuntimeMetadata {
+                codex_rs_version: "0.0.0".to_string(),
+                runtime_os: "linux".to_string(),
+                runtime_os_version: "5.15".to_string(),
+                runtime_arch: "x86_64".to_string(),
+            },
+            ephemeral: false,
+            thread_source: None,
+            initialization_mode: ThreadInitializationMode::New,
+            subagent_source: None,
+            parent_thread_id: None,
+            model: Some("gpt-4o".to_string()),
+            model_provider: "openai".to_string(),
+            sandbox_policy: None,
+            reasoning_effort: None,
+            reasoning_summary: None,
+            service_tier: "default".to_string(),
+            approval_policy: "auto".to_string(),
+            approvals_reviewer: "auto".to_string(),
+            sandbox_network_access: false,
+            collaboration_mode: None,
+            personality: None,
+            workspace_kind: None,
+            num_input_images: 0,
+            is_first_turn: true,
+            status: None,
+            turn_error: None,
+            codex_error_kind: None,
+            codex_error_http_status_code: None,
+            steer_count: None,
+            total_tool_call_count: None,
+            shell_command_count: None,
+            file_change_count: None,
+            mcp_tool_call_count: None,
+            dynamic_tool_call_count: None,
+            subagent_tool_call_count: None,
+            web_search_count: None,
+            image_generation_count: None,
+            input_tokens: Some(100),
+            cached_input_tokens: None,
+            output_tokens: Some(50),
+            reasoning_output_tokens: None,
+            total_tokens: Some(150),
+            before_first_sampling_ms: 0,
+            sampling_ms: 500,
+            between_sampling_overhead_ms: 0,
+            tool_blocking_ms: 0,
+            after_last_sampling_ms: 0,
+            sampling_request_count: 1,
+            sampling_retry_count: 0,
+            duration_ms: Some(500),
+            started_at: Some(1_700_000_000),
+            completed_at: Some(1_700_000_001),
+        },
+    };
+    TrackEventRequest::TurnEvent(Box::new(turn))
+}
+
+/// Integration test: both Http and Langfuse destinations receive a POST
+/// when `send_track_events` is called with a non-empty event list.
+///
+/// This test calls `send_track_events` directly (bypassing the reducer) so
+/// it does not depend on the complex state machine inside `AnalyticsReducer`.
+/// The fanout wiring under test is the per-destination dispatch logic added
+/// in this task.
+#[tokio::test]
+async fn queue_with_langfuse_dest_sends_to_both_destinations() {
+    use super::send_track_events;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let openai_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/analytics-events/events"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1..)
+        .mount(&openai_server)
+        .await;
+
+    let langfuse_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/public/ingestion"))
+        .respond_with(ResponseTemplate::new(207))
+        .expect(1..)
+        .mount(&langfuse_server)
+        .await;
+
+    let auth_manager = make_test_auth_manager_chatgpt();
+    let events = vec![make_sample_turn_event_request()];
+
+    let http_dest = AnalyticsEventsDestination::Http {
+        url: format!("{}/codex/analytics-events/events", openai_server.uri()),
+    };
+    let langfuse_dest = AnalyticsEventsDestination::Langfuse {
+        ingestion_url: format!("{}/api/public/ingestion", langfuse_server.uri()),
+        public_key: "pk".into(),
+        secret_key: "sk".into(),
+    };
+
+    send_track_events(&auth_manager, &http_dest, &events).await;
+    send_track_events(&auth_manager, &langfuse_dest, &events).await;
+
+    // Mocks verify on drop via .expect(1..)
 }
