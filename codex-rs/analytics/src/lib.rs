@@ -3,6 +3,7 @@ mod accepted_lines;
 mod analytics_capture;
 mod client;
 mod events;
+mod langfuse;
 mod facts;
 mod reducer;
 
