@@ -82,9 +82,42 @@ pub(crate) fn translate(events: Vec<TrackEventRequest>) -> IngestionBatch {
 fn translate_one(event: &TrackEventRequest, out: &mut Vec<IngestionEvent>) {
     match event {
         TrackEventRequest::TurnEvent(turn) => translate_turn_event(turn, out),
-        // Other variants intentionally no-op for now; T4+ will extend.
+        TrackEventRequest::McpToolCall(call) => translate_mcp_tool_call(call, out),
+        // Other variants intentionally no-op for now.
         _ => {}
     }
+}
+
+fn translate_mcp_tool_call(
+    call: &crate::events::CodexMcpToolCallEventRequest,
+    out: &mut Vec<IngestionEvent>,
+) {
+    let p = &call.event_params;
+    let base = &p.base;
+
+    // base timestamps are unix milliseconds; convert to seconds for the helper.
+    let start_secs = base.started_at_ms / 1_000;
+    let end_secs = base.completed_at_ms / 1_000;
+
+    let trace_id = format!("codex-{}", base.thread_id);
+    let span_id = format!("codex-mcp-{}-{}", base.turn_id, p.mcp_tool_name);
+
+    let metadata = serde_json::json!({
+        "mcp_error_present": p.mcp_error_present,
+        "plugin_id": p.plugin_id,
+        "terminal_status": p.base.terminal_status,
+    });
+
+    out.push(IngestionEvent::SpanCreate(SpanBody {
+        id: span_id,
+        trace_id,
+        name: format!("mcp:{}/{}", p.mcp_server_name, p.mcp_tool_name),
+        start_time: unix_secs_to_iso8601(start_secs),
+        end_time: Some(unix_secs_to_iso8601(end_secs)),
+        input: None,
+        output: None,
+        metadata: Some(metadata),
+    }));
 }
 
 fn translate_turn_event(
@@ -267,5 +300,73 @@ mod tests {
             assert_eq!(usage.total, 150);
             assert_eq!(usage.unit, "TOKENS");
         }
+    }
+
+    #[test]
+    fn translate_mcp_tool_call_emits_span_on_existing_trace() {
+        use crate::events::*;
+
+        let base = CodexToolItemEventBase {
+            thread_id: "thread_abc".to_string(),
+            turn_id: "turn-42".to_string(),
+            item_id: "item-1".to_string(),
+            app_server_client: CodexAppServerClientMetadata {
+                product_client_id: "test-client".to_string(),
+                client_name: None,
+                client_version: None,
+                rpc_transport: AppServerRpcTransport::Stdio,
+                experimental_api_enabled: None,
+            },
+            runtime: CodexRuntimeMetadata {
+                codex_rs_version: "0.0.0".to_string(),
+                runtime_os: "linux".to_string(),
+                runtime_os_version: "5.15".to_string(),
+                runtime_arch: "x86_64".to_string(),
+            },
+            thread_source: None,
+            subagent_source: None,
+            parent_thread_id: None,
+            tool_name: "semantic_search".to_string(),
+            started_at_ms: 1_700_000_000_000,
+            completed_at_ms: 1_700_000_001_000,
+            duration_ms: Some(1_000),
+            execution_duration_ms: None,
+            review_count: 0,
+            guardian_review_count: 0,
+            user_review_count: 0,
+            final_approval_outcome: FinalApprovalOutcome::NotNeeded,
+            terminal_status: ToolItemTerminalStatus::Completed,
+            failure_kind: None,
+            requested_additional_permissions: false,
+            requested_network_access: false,
+        };
+
+        let call = CodexMcpToolCallEventRequest {
+            event_type: "codex_mcp_tool_call",
+            event_params: CodexMcpToolCallEventParams {
+                base,
+                mcp_server_name: "my-server".to_string(),
+                mcp_tool_name: "semantic_search".to_string(),
+                mcp_error_present: false,
+                plugin_id: None,
+            },
+        };
+        let req = TrackEventRequest::McpToolCall(call);
+
+        let batch = translate(vec![req]);
+        assert_eq!(batch.batch.len(), 1, "expected exactly one SpanCreate");
+
+        let IngestionEvent::SpanCreate(ref body) = batch.batch[0] else {
+            panic!("expected SpanCreate, got {:?}", batch.batch[0]);
+        };
+
+        assert_eq!(body.trace_id, "codex-thread_abc");
+        assert!(
+            body.name.contains("semantic_search"),
+            "span name should contain tool name; got: {}",
+            body.name
+        );
+        assert_eq!(body.name, "mcp:my-server/semantic_search");
+        assert!(body.end_time.is_some(), "end_time should be set");
     }
 }
